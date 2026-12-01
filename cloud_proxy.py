@@ -11,6 +11,7 @@ Single-port HTTP/1.1 + WebSocket Reverse Proxy for Render.com Free (512MB RAM).
     /pay/admin  - Vietnamese admin dashboard (online/accounts, broadcast, giftcode, force backup)
 """
 
+import base64
 import hashlib
 import html
 import http.client
@@ -18,6 +19,7 @@ import json
 import os
 import select
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -37,6 +39,167 @@ STATUS_FILE = LOG_DIR / "backup_status.json"
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "naruto2026")
 START_TIME = time.time()
 CHUNK_SIZE = 65536
+
+
+# ---------- HTTPS-to-Local-WebSocket Bridge (/rpc-http/*) for old Android libcocos2djs ----------
+HTTP_WS_SESSIONS = {}
+HTTP_WS_LOCK = threading.Lock()
+
+
+def _recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_send_frame(sock, payload_bytes, opcode=0x1):
+    """Send a client-masked RFC-6455 WebSocket frame to local Node.js ws server."""
+    mask = os.urandom(4)
+    n = len(payload_bytes)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", n))
+    header.extend(mask)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload_bytes))
+    sock.sendall(bytes(header) + masked)
+
+
+class HttpWsSession:
+    def __init__(self, sid):
+        self.sid = sid
+        self.sock = None
+        self.closed = False
+        self.last_active = time.time()
+        self.queue = []
+        self.cond = threading.Condition()
+        self.send_lock = threading.Lock()
+
+    def connect(self):
+        s = socket.create_connection(("127.0.0.1", GAME_PORT), timeout=10)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET /rpc HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{GAME_PORT}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("latin-1")
+        s.sendall(req)
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = s.recv(4096)
+            if not chunk:
+                s.close()
+                raise RuntimeError("Local WS handshake failed")
+            resp += chunk
+        if b" 101 " not in resp.split(b"\r\n", 1)[0]:
+            s.close()
+            raise RuntimeError("Local WS rejected upgrade")
+        s.settimeout(None)
+        self.sock = s
+        threading.Thread(target=self._reader_loop, daemon=True).start()
+
+    def _reader_loop(self):
+        frag = bytearray()
+        try:
+            while not self.closed:
+                hdr = _recv_exact(self.sock, 2)
+                if not hdr:
+                    break
+                b1, b2 = hdr[0], hdr[1]
+                fin = (b1 & 0x80) != 0
+                opcode = b1 & 0x0F
+                masked = (b2 & 0x80) != 0
+                length = b2 & 0x7F
+                if length == 126:
+                    ext = _recv_exact(self.sock, 2)
+                    if not ext:
+                        break
+                    length = struct.unpack("!H", ext)[0]
+                elif length == 127:
+                    ext = _recv_exact(self.sock, 8)
+                    if not ext:
+                        break
+                    length = struct.unpack("!Q", ext)[0]
+                mask_key = _recv_exact(self.sock, 4) if masked else None
+                payload = _recv_exact(self.sock, length) if length else b""
+                if payload is None:
+                    break
+                if mask_key:
+                    payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+                if opcode == 0x8:  # close
+                    break
+                elif opcode == 0x9:  # ping -> pong
+                    with self.send_lock:
+                        _ws_send_frame(self.sock, payload, opcode=0xA)
+                    continue
+                elif opcode == 0xA:  # pong
+                    continue
+                elif opcode in (0x1, 0x2, 0x0):
+                    frag.extend(payload)
+                    if fin:
+                        text = frag.decode("utf-8", errors="replace")
+                        frag.clear()
+                        with self.cond:
+                            self.queue.append(text)
+                            self.cond.notify_all()
+        except Exception:
+            pass
+        finally:
+            self.close()
+
+    def send_text(self, text_bytes):
+        self.last_active = time.time()
+        if self.closed or not self.sock:
+            raise RuntimeError("Session closed")
+        with self.send_lock:
+            _ws_send_frame(self.sock, text_bytes, opcode=0x1)
+
+    def drain(self, wait_sec=0.0):
+        self.last_active = time.time()
+        with self.cond:
+            if not self.queue and wait_sec > 0 and not self.closed:
+                self.cond.wait(timeout=wait_sec)
+            msgs = list(self.queue)
+            self.queue.clear()
+            return msgs
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        with self.cond:
+            self.cond.notify_all()
+        try:
+            if self.sock:
+                self.sock.close()
+        except Exception:
+            pass
+        with HTTP_WS_LOCK:
+            HTTP_WS_SESSIONS.pop(self.sid, None)
+
+
+def _gc_http_ws_loop():
+    while True:
+        time.sleep(30)
+        now = time.time()
+        with HTTP_WS_LOCK:
+            stale = [s for s in HTTP_WS_SESSIONS.values() if now - s.last_active > 90]
+        for s in stale:
+            s.close()
 
 
 def is_game_up():
@@ -319,6 +482,62 @@ class CloudProxyHandler(BaseHTTPRequestHandler):
 
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        # ---------- /rpc-http/* bridge (native Android HTTPS -> local WS /rpc) ----------
+        if path == "/rpc-http/open" and self.command == "POST":
+            if not is_game_up():
+                return self._send_bytes(503, b'{"ok":false,"err":"starting"}', "application/json; charset=utf-8", "no-store")
+            sid = os.urandom(16).hex()
+            sess = HttpWsSession(sid)
+            try:
+                sess.connect()
+            except Exception as e:
+                return self._send_bytes(502, json.dumps({"ok": False, "err": str(e)}).encode("utf-8"), "application/json; charset=utf-8", "no-store")
+            with HTTP_WS_LOCK:
+                HTTP_WS_SESSIONS[sid] = sess
+            return self._send_bytes(200, json.dumps({"ok": True, "sid": sid}).encode("utf-8"), "application/json; charset=utf-8", "no-store")
+
+        if path == "/rpc-http/send" and self.command == "POST":
+            sid = (qs.get("sid") or [""])[0]
+            with HTTP_WS_LOCK:
+                sess = HTTP_WS_SESSIONS.get(sid)
+            if not sess or sess.closed:
+                return self._send_bytes(410, b'{"ok":false,"closed":true}', "application/json; charset=utf-8", "no-store")
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            try:
+                if body:
+                    sess.send_text(body)
+                msgs = sess.drain(wait_sec=0.18)
+                # Brief extra drain if pushes + response arrive milliseconds apart
+                if msgs:
+                    time.sleep(0.02)
+                    msgs.extend(sess.drain(wait_sec=0.0))
+                return self._send_bytes(200, json.dumps({"ok": True, "msgs": msgs, "closed": sess.closed}).encode("utf-8"), "application/json; charset=utf-8", "no-store")
+            except Exception as e:
+                sess.close()
+                return self._send_bytes(410, json.dumps({"ok": False, "closed": True, "err": str(e)}).encode("utf-8"), "application/json; charset=utf-8", "no-store")
+
+        if path == "/rpc-http/poll":
+            sid = (qs.get("sid") or [""])[0]
+            with HTTP_WS_LOCK:
+                sess = HTTP_WS_SESSIONS.get(sid)
+            if not sess or sess.closed:
+                return self._send_bytes(410, b'{"ok":false,"closed":true}', "application/json; charset=utf-8", "no-store")
+            msgs = sess.drain(wait_sec=15.0)
+            if msgs:
+                time.sleep(0.02)
+                msgs.extend(sess.drain(wait_sec=0.0))
+            return self._send_bytes(200, json.dumps({"ok": True, "msgs": msgs, "closed": sess.closed}).encode("utf-8"), "application/json; charset=utf-8", "no-store")
+
+        if path == "/rpc-http/close":
+            sid = (qs.get("sid") or [""])[0]
+            with HTTP_WS_LOCK:
+                sess = HTTP_WS_SESSIONS.get(sid)
+            if sess:
+                sess.close()
+            return self._send_bytes(200, b'{"ok":true}', "application/json; charset=utf-8", "no-store")
 
         if path == "/pay/ping":
             payload = json.dumps(
@@ -382,7 +601,12 @@ class CloudProxyHandler(BaseHTTPRequestHandler):
                         codes = json.loads(GIFTCODE_FILE.read_text(encoding="utf-8"))
                     except Exception:
                         codes = {}
-                codes[code] = {"gold": gold, "diamond": diamond}
+                items = []
+                if diamond > 0:
+                    items.append({"type": 4, "item_id": 0, "amount": diamond})
+                if gold > 0:
+                    items.append({"type": 3, "item_id": 0, "amount": gold})
+                codes[code] = {"once": True, "items": items}
                 GIFTCODE_FILE.write_text(json.dumps(codes, indent=2, ensure_ascii=False), encoding="utf-8")
                 return self._send_bytes(200, admin_html(f"Đã thêm Giftcode {code} (Vàng: {gold}, KC: {diamond})!").encode("utf-8"), "text/html; charset=utf-8", "no-store")
             return self._send_bytes(200, admin_html("Thiếu mã giftcode!").encode("utf-8"), "text/html; charset=utf-8", "no-store")
@@ -433,6 +657,7 @@ def keepalive_loop():
 
 def main():
     threading.Thread(target=keepalive_loop, daemon=True).start()
+    threading.Thread(target=_gc_http_ws_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), CloudProxyHandler)
     print(f"[cloud_proxy] Listening on 0.0.0.0:{LISTEN_PORT} -> 127.0.0.1:{GAME_PORT}")
     srv.serve_forever()
