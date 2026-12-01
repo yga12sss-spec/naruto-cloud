@@ -1,0 +1,7 @@
+pgame_bundle.tar.gz
+*.tar.gz
+*.apk
+*.ipa
+__pycache__/
+*.pyc
+.env
