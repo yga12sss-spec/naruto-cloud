@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
-GAME_SRC = Path(os.environ.get("GAME_SRC", r"D:\game\ninja-rebirth-ios-ban-giao\ninja-rebirth-local"))
+GAME_SRC = Path(os.environ.get("GAME_SRC", r"C:\Users\hain7\.gemini\antigravity\scratch\ninja-rebirth-android\ninja-rebirth-local"))
 BUNDLE_OUT = PROJECT_DIR / "pgame_bundle.tar.gz"
 
 HF_REPO = os.environ.get("HF_REPO", "yvippro11/naruto-save")
