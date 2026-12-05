@@ -5,7 +5,7 @@ Kiến trúc chạy 24/7 miễn phí trên **Render.com Free Web Service (512MB 
 ## Biến môi trường cần đặt trên Render (Environment Variables)
 - `HF_REPO`: `yvippro11/naruto-save`
 - `HF_TOKEN`: Token Hugging Face (có quyền Write)
-- `ADMIN_KEY`: Mật khẩu trang `/pay/admin` (mặc định: `naruto2026`)
+- `ADMIN_KEY`: Mật khẩu trang `/pay/admin` và `/gm` (đặt trong Environment Variables của Render)
 - `PUBLIC_PORT`: `443`
 
 ## Endpoints

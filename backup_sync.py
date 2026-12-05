@@ -342,6 +342,22 @@ def cmd_backup_save(save_path, force=False):
             os.unlink(tmp_gz)
 
 
+def cmd_restore_acl(acl_path):
+    acl_path = Path(acl_path)
+    acl_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        sz = download_hf_file("proxy_acl.json", acl_path)
+        json.loads(acl_path.read_text(encoding="utf-8"))
+        print(f"[sync] Restored proxy_acl.json ({sz} bytes).")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            print("[sync] No proxy_acl.json on HF yet (404). Using default open ACL.")
+        else:
+            print(f"[sync] Restore ACL HTTP error: {e}")
+    except Exception as e:
+        print(f"[sync] Restore ACL error: {e}")
+
+
 def cmd_daemon(save_path, interval=180):
     print(f"[sync] Daemon running every {interval}s for {save_path}")
     # Seed initial hash from restored file so we don't immediately re-upload identical state
@@ -369,6 +385,8 @@ def main():
         cmd_download_bundle(sys.argv[2])
     elif cmd == "restore-save":
         cmd_restore_save(sys.argv[2])
+    elif cmd == "restore-acl":
+        cmd_restore_acl(sys.argv[2])
     elif cmd == "backup-save":
         force = "--force" in sys.argv[3:]
         ok = cmd_backup_save(sys.argv[2], force=force)

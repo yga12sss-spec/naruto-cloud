@@ -23,9 +23,10 @@ if [ ! -f "${GAME_DIR}/server/index.js" ]; then
     python3 /app/backup_sync.py download-bundle "${GAME_DIR}" >> "${LOG_DIR}/sync.log" 2>&1
 fi
 
-# 3. Restore latest player save from Hugging Face BEFORE starting game server
-echo "[start_cloud] Restoring latest player save from Hugging Face..."
+# 3. Restore latest player save & proxy ACL from Hugging Face BEFORE starting game server
+echo "[start_cloud] Restoring latest player save & ACL from Hugging Face..."
 python3 /app/backup_sync.py restore-save "${SAVE_FILE}" >> "${LOG_DIR}/sync.log" 2>&1 || true
+python3 /app/backup_sync.py restore-acl "${GAME_DIR}/data/proxy_acl.json" >> "${LOG_DIR}/sync.log" 2>&1 || true
 
 # Ensure valid save.json exists
 mkdir -p "$(dirname "${SAVE_FILE}")"
