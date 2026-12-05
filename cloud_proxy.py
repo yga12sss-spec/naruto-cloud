@@ -624,6 +624,9 @@ class CloudProxyHandler(BaseHTTPRequestHandler):
 
         # ---------- /rpc-http/* bridge (native Android HTTPS -> local WS /rpc) ----------
         if path == "/rpc-http/open" and self.command == "POST":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
             if not is_game_up():
                 return self._send_bytes(503, b'{"ok":false,"err":"starting"}', "application/json; charset=utf-8", "no-store")
             sid = os.urandom(16).hex()
@@ -688,6 +691,9 @@ class CloudProxyHandler(BaseHTTPRequestHandler):
             return self._send_bytes(200, json.dumps({"ok": True, "msgs": msgs, "closed": sess.closed}).encode("utf-8"), "application/json; charset=utf-8", "no-store")
 
         if path == "/rpc-http/close":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
             sid = (qs.get("sid") or [""])[0]
             with HTTP_WS_LOCK:
                 sess = HTTP_WS_SESSIONS.get(sid)
